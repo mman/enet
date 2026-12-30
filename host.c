@@ -239,6 +239,8 @@ enet_host_connect (ENetHost * host, const ENetAddress * address, size_t channelC
     currentPeer -> state = ENET_PEER_STATE_CONNECTING;
     enet_list_insert (enet_list_end (& host -> activePeers), & currentPeer -> activePeerList);
     currentPeer -> peerAddress = * address;
+    /* the slot may still hold the source address of its previous peer */
+    memset (& currentPeer -> localAddress, 0, sizeof (currentPeer -> localAddress));
     currentPeer -> connectID = enet_host_random (host);
     currentPeer -> mtu = host -> mtu;
 
