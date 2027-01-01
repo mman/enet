@@ -310,6 +310,27 @@ enet_protocol_clamp_throttle (ENetPeer * peer)
       peer -> packetThrottleDeceleration = ENET_PEER_PACKET_THROTTLE_SCALE;
 }
 
+/* The answer to a CONNECT was sent ENET_HANDSHAKE_ATTEMPTS times already, and the client still asks: it did not get any.
+   Answer again. One answer per request amplifies nothing. */
+static void
+enet_protocol_repeat_verify_connect (ENetPeer * peer)
+{
+    ENetOutgoingCommand * outgoingCommand;
+
+    if (peer -> state != ENET_PEER_STATE_ACKNOWLEDGING_CONNECT ||
+        enet_list_empty (& peer -> sentReliableCommands))
+      return;
+
+    outgoingCommand = (ENetOutgoingCommand *) enet_list_front (& peer -> sentReliableCommands);
+
+    if (outgoingCommand -> sendAttempts < ENET_HANDSHAKE_ATTEMPTS)
+      return;
+
+    HASH_DELETE (sentReliableCommandHash, peer -> sentReliableCommandsHashTable, outgoingCommand);
+
+    enet_list_insert (enet_list_begin (& peer -> outgoingCommands), enet_list_remove (& outgoingCommand -> outgoingCommandList));
+}
+
 static ENetPeer *
 enet_protocol_handle_connect (ENetHost * host, ENetProtocolHeader * header, ENetProtocol * command)
 {
@@ -350,7 +371,11 @@ enet_protocol_handle_connect (ENetHost * host, ENetProtocolHeader * header, ENet
             {
                 if (currentPeer -> peerAddress.port == host -> peerAddress.port &&
                     currentPeer -> connectID == command -> connect.connectID)
+                {
+                  enet_protocol_repeat_verify_connect (currentPeer);
+
                   return NULL;
+                }
 
                 ++ duplicatePeers;
             }
@@ -1022,6 +1047,7 @@ enet_protocol_handle_incoming_commands (ENetHost * host, ENetEvent * event)
     size_t headerSize;
     enet_uint16 peerID, flags;
     enet_uint8 sessionID;
+    int isConnectConfirmed = 0;
 
     if (host -> receivedDataLength < (size_t) & ((ENetProtocolHeader *) 0) -> sentTime)
       return 0;
@@ -1095,6 +1121,11 @@ enet_protocol_handle_incoming_commands (ENetHost * host, ENetEvent * event)
 
     if (peer != NULL)
     {
+       /* the peer and session IDs are known only to who has received our VERIFY_CONNECT */
+       isConnectConfirmed = peer -> state == ENET_PEER_STATE_ACKNOWLEDGING_CONNECT &&
+                              in6_equal (peer -> peerAddress.host, host -> peerAddress.host) &&
+                              peer -> peerAddress.port == host -> peerAddress.port;
+
        peer -> peerAddress.host = host -> peerAddress.host;
        peer -> peerAddress.port = host -> peerAddress.port;
        peer -> localAddress = host -> localAddress;
@@ -1136,6 +1167,22 @@ enet_protocol_handle_incoming_commands (ENetHost * host, ENetEvent * event)
                    command -> header.command,
                    command -> header.reliableSequenceNumber);
 #endif
+
+       /* The client is connected and has moved on, only its acknowledgement was lost. Waiting for another one would
+          lose the connection: VERIFY_CONNECT is not repeated more than ENET_HANDSHAKE_ATTEMPTS times. */
+       if (isConnectConfirmed &&
+           peer -> state == ENET_PEER_STATE_ACKNOWLEDGING_CONNECT &&
+           commandNumber != ENET_PROTOCOL_COMMAND_ACKNOWLEDGE &&
+           commandNumber != ENET_PROTOCOL_COMMAND_CONNECT &&
+           commandNumber != ENET_PROTOCOL_COMMAND_VERIFY_CONNECT &&
+           commandNumber != ENET_PROTOCOL_COMMAND_DISCONNECT &&
+           enet_protocol_remove_sent_reliable_command (peer, 1, 0xFF) == ENET_PROTOCOL_COMMAND_VERIFY_CONNECT)
+       {
+          peer -> lastReceiveTime = ENET_MAX (host -> serviceTime, 1);
+          peer -> earliestTimeout = 0;
+
+          enet_protocol_notify_connect (host, peer, event);
+       }
 
        switch (commandNumber)
        {
@@ -1391,17 +1438,26 @@ enet_protocol_check_timeouts (ENetHost * host, ENetPeer * peer, ENetEvent * even
            ENET_TIME_LESS (outgoingCommand -> sentTime, peer -> earliestTimeout))
          peer -> earliestTimeout = outgoingCommand -> sentTime;
 
-       if ((peer -> state == ENET_PEER_STATE_ACKNOWLEDGING_CONNECT &&
-             outgoingCommand -> sendAttempts >= ENET_HANDSHAKE_ATTEMPTS) ||
-           (peer -> earliestTimeout != 0 &&
+       if (peer -> earliestTimeout != 0 &&
              (ENET_TIME_DIFFERENCE (host -> serviceTime, peer -> earliestTimeout) >= peer -> timeoutMaximum ||
                ((outgoingCommand -> sendAttempts > 32 ||
                  (1u << (outgoingCommand -> sendAttempts > 0 ? outgoingCommand -> sendAttempts - 1 : 0)) >= peer -> timeoutLimit) &&
-                 ENET_TIME_DIFFERENCE (host -> serviceTime, peer -> earliestTimeout) >= peer -> timeoutMinimum))))
+                 ENET_TIME_DIFFERENCE (host -> serviceTime, peer -> earliestTimeout) >= peer -> timeoutMinimum)))
        {
           enet_protocol_notify_disconnect (host, peer, event);
 
           return 1;
+       }
+
+       /* A forged CONNECT must not make us send more than ENET_HANDSHAKE_ATTEMPTS answers. Keep the peer though: a real
+          client may have received an answer, it considers itself connected then and does not repeat its CONNECT. */
+       if (peer -> state == ENET_PEER_STATE_ACKNOWLEDGING_CONNECT &&
+           outgoingCommand -> sendAttempts >= ENET_HANDSHAKE_ATTEMPTS)
+       {
+          outgoingCommand -> roundTripTimeout *= 2;
+          peer -> nextTimeout = outgoingCommand -> sentTime + outgoingCommand -> roundTripTimeout;
+
+          continue;
        }
 
        ++ peer -> packetsLost;
