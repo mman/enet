@@ -269,6 +269,8 @@ enet_protocol_remove_sent_reliable_command (ENetPeer * peer, enet_uint16 reliabl
 
     if (outgoingCommand -> packet != NULL)
     {
+       peer -> reliableDataAcknowledged += outgoingCommand -> fragmentLength;
+
        if (wasSent)
          peer -> reliableDataInTransit -= outgoingCommand -> fragmentLength;
        else
@@ -877,6 +879,154 @@ enet_protocol_handle_disconnect (ENetHost * host, ENetPeer * peer, const ENetPro
     return 0;
 }
 
+/* Takes a sent reliable command back, so that it is sent again before the data that was queued later. */
+static void
+enet_protocol_resend_command (ENetPeer * peer, ENetOutgoingCommand * outgoingCommand, ENetListIterator insertPosition, ENetListIterator insertSendReliablePosition)
+{
+    HASH_DELETE (sentReliableCommandHash, peer -> sentReliableCommandsHashTable, outgoingCommand);
+
+    if (outgoingCommand -> packet != NULL)
+    {
+       peer -> reliableDataInQueue += outgoingCommand -> fragmentLength;
+       peer -> reliableDataInTransit -= outgoingCommand -> fragmentLength;
+
+       enet_list_insert (insertSendReliablePosition, enet_list_remove (& outgoingCommand -> outgoingCommandList));
+    }
+    else
+      enet_list_insert (insertPosition, enet_list_remove (& outgoingCommand -> outgoingCommandList));
+}
+
+static int
+enet_protocol_uses_loss_recovery (const ENetPeer * peer)
+{
+    return peer -> lossRecovery &&
+           (peer -> state == ENET_PEER_STATE_CONNECTED || peer -> state == ENET_PEER_STATE_DISCONNECT_LATER);
+}
+
+/* Must be called before the acknowledged command is removed. */
+static void
+enet_protocol_recovery_acknowledge (ENetHost * host, ENetPeer * peer, enet_uint16 reliableSequenceNumber, enet_uint8 channelID, enet_uint16 sentTime, enet_uint32 roundTripTime)
+{
+    ENetOutgoingCommand * outgoingCommand = NULL;
+    enet_uint32 key = ENET_SENT_RELIABLE_COMMAND_KEY (channelID, reliableSequenceNumber);
+
+    peer -> latestRoundTripTime = roundTripTime;
+    peer -> lastAcknowledgeTime = host -> serviceTime;
+    peer -> probeCount = 0;
+
+    HASH_FIND (sentReliableCommandHash, peer -> sentReliableCommandsHashTable, & key, sizeof (enet_uint32), outgoingCommand);
+    if (outgoingCommand == NULL)
+      return;
+
+    /* The acknowledgement repeats the sent time. If it differs, an earlier copy of the command arrived, which says nothing
+       about the datagrams sent since then. */
+    if ((outgoingCommand -> sentTime & 0xFFFF) == sentTime &&
+        outgoingCommand -> packetNumber - peer -> acknowledgedPacketNumber < 0x80000000u)
+      peer -> acknowledgedPacketNumber = outgoingCommand -> packetNumber;
+
+    if (peer -> recoveryWindow < ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE)
+      peer -> recoveryWindow = ENET_MIN (peer -> recoveryWindow + outgoingCommand -> fragmentLength, ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE);
+}
+
+/* RFC 9002, section 6.1: a command is lost if a later datagram was acknowledged and it was sent long enough before. */
+static void
+enet_protocol_detect_lost_commands (ENetHost * host, ENetPeer * peer)
+{
+    ENetListIterator currentCommand = enet_list_begin (& peer -> sentReliableCommands),
+                     insertPosition = enet_list_begin (& peer -> outgoingCommands),
+                     insertSendReliablePosition = enet_list_begin (& peer -> outgoingSendReliableCommands);
+    enet_uint32 lossDelay = ENET_MAX (peer -> roundTripTime, peer -> latestRoundTripTime);
+
+    lossDelay += lossDelay / 8 + 1;
+
+    /* The list is sorted by packetNumber, because commands are appended when they are sent. */
+    while (currentCommand != enet_list_end (& peer -> sentReliableCommands))
+    {
+       ENetOutgoingCommand * outgoingCommand = (ENetOutgoingCommand *) currentCommand;
+       enet_uint32 sentBefore = peer -> acknowledgedPacketNumber - outgoingCommand -> packetNumber;
+
+       currentCommand = enet_list_next (currentCommand);
+
+       if (sentBefore == 0 || sentBefore >= 0x80000000u)
+         break;
+
+       if (sentBefore < ENET_PEER_LOSS_PACKET_THRESHOLD &&
+           ENET_TIME_DIFFERENCE (host -> serviceTime, outgoingCommand -> sentTime) < lossDelay)
+         continue;
+
+       ++ peer -> packetsLost;
+       peer -> reliableDataLost += outgoingCommand -> fragmentLength;
+
+       enet_protocol_resend_command (peer, outgoingCommand, insertPosition, insertSendReliablePosition);
+    }
+}
+
+/* RFC 9002, section 6.2: nothing was acknowledged for a while, so ask for an acknowledgement with the oldest commands. */
+static int
+enet_protocol_check_probe_timeout (ENetHost * host, ENetPeer * peer, ENetEvent * event)
+{
+    ENetListIterator currentCommand, insertPosition, insertSendReliablePosition;
+    enet_uint32 silentSince, probeStart, probeTimeout;
+    int commandCount;
+
+    enet_protocol_detect_lost_commands (host, peer);
+
+    if (enet_list_empty (& peer -> sentReliableCommands))
+      return 0;
+
+    silentSince = ((ENetOutgoingCommand *) enet_list_front (& peer -> sentReliableCommands)) -> sentTime;
+    if (ENET_TIME_LESS (silentSince, peer -> lastAcknowledgeTime))
+      silentSince = peer -> lastAcknowledgeTime;
+
+    probeTimeout = peer -> roundTripTime + ENET_MAX (4 * peer -> roundTripTimeVariance, 1) + ENET_PEER_PROBE_ACKNOWLEDGE_DELAY;
+    if (peer -> probeCount > 0)
+      probeTimeout = ENET_MAX (probeTimeout, ENET_MIN (probeTimeout << ENET_MIN (peer -> probeCount, 10), ENET_PEER_PROBE_TIMEOUT_MAXIMUM));
+
+    probeStart = peer -> probeCount > 0 ? peer -> probeTime : silentSince;
+
+    if (peer -> probeCount > 0 &&
+        ENET_TIME_DIFFERENCE (host -> serviceTime, peer -> earliestTimeout) >= peer -> timeoutMaximum)
+    {
+       enet_protocol_notify_disconnect (host, peer, event);
+
+       return 1;
+    }
+
+    if (ENET_TIME_DIFFERENCE (host -> serviceTime, probeStart) < probeTimeout)
+      return 0;
+
+    if (peer -> probeCount == 0)
+      peer -> earliestTimeout = silentSince;
+
+    ++ peer -> probeCount;
+    peer -> probeTime = host -> serviceTime;
+
+    /* Two probes went unanswered. Start again with a small window, so that the data which piled up does not leave in one
+       burst when the peer is back (RFC 9002, section 7.6). */
+    if (peer -> probeCount >= 2)
+      peer -> recoveryWindow = ENET_PEER_RECOVERY_WINDOW_PACKETS * peer -> mtu;
+
+    insertPosition = enet_list_begin (& peer -> outgoingCommands);
+    insertSendReliablePosition = enet_list_begin (& peer -> outgoingSendReliableCommands);
+
+    for (commandCount = 0, currentCommand = enet_list_begin (& peer -> sentReliableCommands);
+         currentCommand != enet_list_end (& peer -> sentReliableCommands) &&
+           (commandCount < ENET_PEER_PROBE_COMMANDS || peer -> probeCount >= 2);
+         ++ commandCount)
+    {
+       ENetOutgoingCommand * outgoingCommand = (ENetOutgoingCommand *) currentCommand;
+
+       currentCommand = enet_list_next (currentCommand);
+
+       ++ peer -> packetsLost;
+       peer -> reliableDataLost += outgoingCommand -> fragmentLength;
+
+       enet_protocol_resend_command (peer, outgoingCommand, insertPosition, insertSendReliablePosition);
+    }
+
+    return 0;
+}
+
 static int
 enet_protocol_handle_acknowledge (ENetHost * host, ENetEvent * event, ENetPeer * peer, const ENetProtocol * command)
 {
@@ -945,7 +1095,13 @@ enet_protocol_handle_acknowledge (ENetHost * host, ENetEvent * event, ENetPeer *
 
     receivedReliableSequenceNumber = ENET_NET_TO_HOST_16 (command -> acknowledge.receivedReliableSequenceNumber);
 
+    if (enet_protocol_uses_loss_recovery (peer))
+      enet_protocol_recovery_acknowledge (host, peer, receivedReliableSequenceNumber, command -> header.channelID, receivedSentTime & 0xFFFF, roundTripTime);
+
     commandNumber = enet_protocol_remove_sent_reliable_command (peer, receivedReliableSequenceNumber, command -> header.channelID);
+
+    if (enet_protocol_uses_loss_recovery (peer))
+      enet_protocol_detect_lost_commands (host, peer);
 
     switch (peer -> state)
     {
@@ -1421,6 +1577,9 @@ enet_protocol_check_timeouts (ENetHost * host, ENetPeer * peer, ENetEvent * even
     ENetOutgoingCommand * outgoingCommand;
     ENetListIterator currentCommand, insertPosition, insertSendReliablePosition;
 
+    if (enet_protocol_uses_loss_recovery (peer))
+      return enet_protocol_check_probe_timeout (host, peer, event);
+
     currentCommand = enet_list_begin (& peer -> sentReliableCommands);
     insertPosition = enet_list_begin (& peer -> outgoingCommands);
     insertSendReliablePosition = enet_list_begin (& peer -> outgoingSendReliableCommands);
@@ -1551,6 +1710,9 @@ enet_protocol_check_outgoing_commands (ENetHost * host, ENetPeer * peer, ENetLis
           {
              enet_uint32 windowSize = (peer -> packetThrottle * peer -> windowSize) / ENET_PEER_PACKET_THROTTLE_SCALE;
 
+             if (enet_protocol_uses_loss_recovery (peer))
+               windowSize = ENET_MIN (windowSize, peer -> recoveryWindow);
+
              if (peer -> reliableDataInTransit + outgoingCommand -> fragmentLength > ENET_MAX (windowSize, peer -> mtu))
              {
                 currentSendReliableCommand = enet_list_end (& peer -> outgoingSendReliableCommands);
@@ -1606,6 +1768,7 @@ enet_protocol_check_outgoing_commands (ENetHost * host, ENetPeer * peer, ENetLis
           HASH_ADD (sentReliableCommandHash, peer -> sentReliableCommandsHashTable, sentReliableCommandKey, sizeof (enet_uint32), outgoingCommand);
 
           outgoingCommand -> sentTime = host -> serviceTime;
+          outgoingCommand -> packetNumber = peer -> outgoingPacketNumber + 1;
 
           host -> headerFlags |= ENET_PROTOCOL_HEADER_FLAG_SENT_TIME;
 
@@ -1733,7 +1896,8 @@ enet_protocol_send_outgoing_commands (ENetHost * host, ENetEvent * event, int ch
 
         if (checkForTimeouts != 0 &&
             ! enet_list_empty (& currentPeer -> sentReliableCommands) &&
-            ENET_TIME_GREATER_EQUAL (host -> serviceTime, currentPeer -> nextTimeout) &&
+            (enet_protocol_uses_loss_recovery (currentPeer) ||
+              ENET_TIME_GREATER_EQUAL (host -> serviceTime, currentPeer -> nextTimeout)) &&
             enet_protocol_check_timeouts (host, currentPeer, event) == 1)
         {
             if (event != NULL && event -> type != ENET_EVENT_TYPE_NONE)
@@ -1827,6 +1991,7 @@ enet_protocol_send_outgoing_commands (ENetHost * host, ENetEvent * event, int ch
         }
 
         currentPeer -> lastSendTime = host -> serviceTime;
+        ++ currentPeer -> outgoingPacketNumber;
 
         if (currentPeer -> state == ENET_PEER_STATE_CONNECTING && currentPeer -> packetsLost == 2) {
             // Disable QoS tagging if we don't get a response to 2 connection requests in a row.

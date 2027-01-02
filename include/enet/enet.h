@@ -198,6 +198,7 @@ typedef struct _ENetOutgoingCommand
    enet_uint32  fragmentOffset;
    enet_uint16  fragmentLength;
    enet_uint16  sendAttempts;
+   enet_uint32  packetNumber;            /**< number of the datagram this command was last sent in, see enet_peer_loss_recovery */
    ENetProtocol command;
    ENetPacket * packet;
    enet_uint32  sentReliableCommandKey;  /**< packed (channelID << 16 | reliableSequenceNumber) for hash lookup */
@@ -259,6 +260,11 @@ enum
    ENET_PEER_TIMEOUT_MINIMUM              = 5000,
    ENET_PEER_TIMEOUT_MAXIMUM              = 30000,
    ENET_PEER_PING_INTERVAL                = 500,
+   ENET_PEER_LOSS_PACKET_THRESHOLD        = 3,
+   ENET_PEER_PROBE_COMMANDS               = 2,
+   ENET_PEER_PROBE_ACKNOWLEDGE_DELAY      = 10,
+   ENET_PEER_PROBE_TIMEOUT_MAXIMUM        = 1000,
+   ENET_PEER_RECOVERY_WINDOW_PACKETS      = 2,
    ENET_PEER_UNSEQUENCED_WINDOWS          = 64,
    ENET_PEER_UNSEQUENCED_WINDOW_SIZE      = 1024,
    ENET_PEER_FREE_UNSEQUENCED_WINDOWS     = 32,
@@ -359,6 +365,16 @@ typedef struct _ENetPeer
    enet_uint32   unsequencedWindow [ENET_PEER_UNSEQUENCED_WINDOW_SIZE / 32]; 
    enet_uint32   eventData;
    size_t        totalWaitingData;
+   int           lossRecovery;               /**< non-zero if enabled with enet_peer_loss_recovery */
+   enet_uint32   outgoingPacketNumber;       /**< number of the last datagram sent to the peer */
+   enet_uint32   acknowledgedPacketNumber;   /**< highest datagram number the peer acknowledged reliable data of */
+   enet_uint32   latestRoundTripTime;
+   enet_uint32   lastAcknowledgeTime;
+   enet_uint32   probeCount;                 /**< probe timeouts since the last acknowledgement */
+   enet_uint32   probeTime;                  /**< time of the last probe */
+   enet_uint32   recoveryWindow;             /**< limit for reliable data in transit, small after the peer was silent */
+   enet_uint32   reliableDataAcknowledged;   /**< total bytes of reliable data the peer acknowledged, wraps around */
+   enet_uint32   reliableDataLost;           /**< total bytes of reliable data considered lost, wraps around */
 } ENetPeer;
 
 /** An ENet packet compressor for compressing UDP packets before socket sends or receives.
@@ -655,6 +671,7 @@ ENET_API void                enet_peer_reset (ENetPeer *);
 ENET_API void                enet_peer_disconnect (ENetPeer *, enet_uint32);
 ENET_API void                enet_peer_disconnect_now (ENetPeer *, enet_uint32);
 ENET_API void                enet_peer_disconnect_later (ENetPeer *, enet_uint32);
+ENET_API void                enet_peer_loss_recovery (ENetPeer *, int);
 ENET_API void                enet_peer_throttle_configure (ENetPeer *, enet_uint32, enet_uint32, enet_uint32);
 extern int                   enet_peer_throttle (ENetPeer *, enet_uint32);
 extern void                  enet_peer_reset_queues (ENetPeer *);

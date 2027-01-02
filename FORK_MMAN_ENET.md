@@ -42,6 +42,21 @@ Several commits refine the reliability layer:
 - Reliable outgoing commands get more leeway to be acknowledged before being considered lost.
 - Fix for excessive retransmissions when RTT variance is exactly 0.
 
+### Loss recovery (optional)
+
+`enet_peer_loss_recovery (peer, 1)` makes the sender find lost reliable packets with the rules of QUIC (RFC 9002) instead of one doubling timeout per packet:
+
+- A packet is lost when a later one was acknowledged and either 3 datagrams were sent in between or 9/8 of the round trip time passed.
+- While nothing is acknowledged, only the oldest packets are sent again as a probe, at most about once per second once the interval has grown.
+- After two unanswered probes the window shrinks to 2 packets and grows with acknowledgements, so the backlog does not leave in one burst.
+- A silent peer is disconnected after `timeoutMaximum`.
+
+It is off by default and set per peer. The protocol does not change, so either side can enable it alone. To survive a break of several seconds, both sides have to enable it. It does not limit the rate of new data: on a slow link the application has to send less when `reliableDataInQueue` and `reliableDataInTransit` grow, otherwise the faster resends add to the congestion.
+
+The peer also counts `reliableDataAcknowledged` and `reliableDataLost`, from which an application can calculate the delivered rate.
+
+`tests/loss_recovery.c` checks this on a simulated clock and network: `cmake -B build -DENET_BUILD_TESTS=ON && cmake --build build && (cd build && ctest)`.
+
 ## 5. Packet Statistics & Per-Peer MTU
 
 - **Packet statistics**: `ENetPacket` gains fields for `queueTime`, `firstSendTime`, `ackTime`, `totalSendAttempts`, and `fragmentCount`, allowing applications to do flow control and monitor delivery performance.

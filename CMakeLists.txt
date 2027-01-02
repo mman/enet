@@ -115,3 +115,9 @@ install(TARGETS enet
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/enet
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
+
+option(ENET_BUILD_TESTS "Build the tests" OFF)
+if(ENET_BUILD_TESTS AND NOT WIN32)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
