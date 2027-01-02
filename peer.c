@@ -452,6 +452,16 @@ enet_peer_reset (ENetPeer * peer)
     peer -> eventData = 0;
     peer -> totalWaitingData = 0;
     peer -> flags = 0;
+    peer -> lossRecovery = 0;
+    peer -> outgoingPacketNumber = 0;
+    peer -> acknowledgedPacketNumber = 0;
+    peer -> latestRoundTripTime = 0;
+    peer -> lastAcknowledgeTime = 0;
+    peer -> probeCount = 0;
+    peer -> probeTime = 0;
+    peer -> recoveryWindow = ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE;
+    peer -> reliableDataAcknowledged = 0;
+    peer -> reliableDataLost = 0;
 
     memset (peer -> unsequencedWindow, 0, sizeof (peer -> unsequencedWindow));
     
@@ -517,6 +527,36 @@ enet_peer_timeout (ENetPeer * peer, enet_uint32 timeoutLimit, enet_uint32 timeou
     peer -> timeoutLimit = timeoutLimit ? timeoutLimit : ENET_PEER_TIMEOUT_LIMIT;
     peer -> timeoutMinimum = timeoutMinimum ? timeoutMinimum : ENET_PEER_TIMEOUT_MINIMUM;
     peer -> timeoutMaximum = timeoutMaximum ? timeoutMaximum : ENET_PEER_TIMEOUT_MAXIMUM;
+}
+
+/** Selects how lost reliable packets are found and sent again.
+
+    By default every reliable packet waits for its own timeout, which doubles each time the packet is sent again.
+
+    With loss recovery enabled, ENet follows the rules of QUIC (RFC 9002) instead:
+    - A packet is lost when the peer acknowledged a later one, and either ENET_PEER_LOSS_PACKET_THRESHOLD datagrams were
+      sent in between or 9/8 of the round trip time passed.
+    - When nothing is acknowledged, only the oldest packets are sent again as a probe. The time between two probes doubles
+      up to ENET_PEER_PROBE_TIMEOUT_MAXIMUM.
+    - After two unanswered probes, all data in transit counts as lost. It is sent again in small steps, which grow with the
+      acknowledgements that arrive.
+
+    @param peer the peer to adjust
+    @param enabled non-zero to enable loss recovery, zero (the default) to disable it
+    @remarks Call this when the peer is connected. It changes only what this side sends. The protocol stays the same, so the
+    other side neither needs to enable it nor to support it. Enable it on both sides to survive a break of several seconds.
+    @remarks A connected peer that stops answering is disconnected after the maximum timeout set with enet_peer_timeout. The
+    timeout limit and the minimum timeout are not used, because probes are sent until then.
+    @remarks This does not limit the rate of new data. An application that sends a lot of reliable data has to send less when
+    reliableDataInQueue and reliableDataInTransit grow. Otherwise the faster resends add to the congestion.
+*/
+void
+enet_peer_loss_recovery (ENetPeer * peer, int enabled)
+{
+    peer -> lossRecovery = enabled != 0;
+    peer -> probeCount = 0;
+    peer -> recoveryWindow = ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE;
+    peer -> lastAcknowledgeTime = peer -> host -> serviceTime;
 }
 
 /** Force an immediate disconnection from a peer.
@@ -704,6 +744,7 @@ enet_peer_setup_outgoing_command (ENetPeer * peer, ENetOutgoingCommand * outgoin
     }
 
     outgoingCommand -> sendAttempts = 0;
+    outgoingCommand -> packetNumber = 0;
     outgoingCommand -> sentTime = 0;
     outgoingCommand -> roundTripTimeout = 0;
     outgoingCommand -> command.header.reliableSequenceNumber = ENET_HOST_TO_NET_16 (outgoingCommand -> reliableSequenceNumber);
